@@ -423,6 +423,32 @@
         <button class="btn btn-secondary" onclick="discoverEncryptedTunnelNow()">🔄 Auto-Detectar PC</button>
       </div>
 
+      <!-- Estado de Biblioteca en la Nube (Solo Lectura en Web / Lectura+Escritura solo en PC Local) -->
+      <div id="spacesCloudStatusBox" style="display: none; background: rgba(59, 130, 246, 0.1); border: 1px solid rgba(59, 130, 246, 0.35); border-radius: 12px; padding: 12px; margin-bottom: 14px;">
+        <div style="font-size: 0.76rem; color: #60a5fa; font-weight: 800; margin-bottom: 4px;">
+          ☁️ BIBLIOTECA EN LA NUBE (DIGITALOCEAN SPACES)
+        </div>
+        <div id="spacesCloudSummaryText" style="font-size: 0.8rem; color: var(--text); margin-bottom: 8px;"></div>
+        <div id="spacesLocalControls" style="display: none;">
+          <button id="spacesSyncNowBtn" class="btn btn-secondary" style="padding: 8px 12px; font-size: 0.78rem; width: 100%; margin-bottom: 8px;" onclick="syncSpacesNow()">
+            ☁️ Subir / Sincronizar Capítulos a Spaces Ahora
+          </button>
+          <details id="spacesConfigDetails" style="font-size: 0.78rem; color: var(--muted);">
+            <summary style="cursor: pointer; font-weight: 700; color: var(--text); padding: 4px 0;">⚙️ Configurar credenciales de Spaces (solo PC local)</summary>
+            <div style="display: grid; gap: 8px; margin-top: 8px;">
+              <input type="text" id="spacesBucketInput" class="form-input" placeholder="Nombre del Space (bucket)" />
+              <input type="text" id="spacesRegionInput" class="form-input" placeholder="Región (ej: nyc3, sfo3, ams3)" value="nyc3" />
+              <input type="text" id="spacesKeyInput" class="form-input" placeholder="Access Key de Spaces" />
+              <input type="password" id="spacesSecretInput" class="form-input" placeholder="Secret Key de Spaces" />
+              <input type="text" id="spacesCdnInput" class="form-input" placeholder="URL CDN opcional (ej: https://bucket.nyc3.cdn.digitaloceanspaces.com)" />
+              <button class="btn btn-primary" style="padding: 8px 12px; font-size: 0.78rem;" onclick="saveSpacesConfigLocal()">
+                💾 Guardar y Sincronizar Biblioteca
+              </button>
+            </div>
+          </details>
+        </div>
+      </div>
+
       <div style="border-top: 1px solid var(--border); padding-top: 12px; font-size: 0.8rem; color: var(--muted); display: flex; justify-content: space-between;">
         <span>💾 Espacio usado en este dispositivo:</span>
         <strong id="storageUsageText" style="color: var(--text);">Calculando...</strong>
