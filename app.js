@@ -5,8 +5,10 @@
 const GH_PAGES_DISCOVERY_URL = 'https://ronalses.github.io/melo-audible/tunnel_sync.json';
 
 let serverBooks = [];
+let cloudBooks = [];
 let serverVoices = [];
 let geminiPoolStatus = null;
+let serverSpacesStatus = null;
 let offlineBooksMap = {};
 let downloadedStats = { byBook: {}, totalBytes: 0 };
 let playbackStates = {};
@@ -14,6 +16,7 @@ const voiceSampleAudio = new Audio();
 let activeSampleVoiceId = null;
 
 let isServerOnline = false;
+let isCloudOnline = false;
 let syncInFlight = false;
 let syncLoopTimer = null;
 let hasUserInteracted = false;
@@ -87,7 +90,7 @@ function _hexToBytes(hex) {
   return out;
 }
 
-async function decryptTunnelSyncPayload(encObj, secretHex) {
+async function decryptTunnelSyncPayloadObj(encObj, secretHex) {
   if (!encObj || !encObj.nonce || !encObj.ct || !encObj.mac || !secretHex) return null;
   const macBytes = await _sha256Bytes(`${secretHex}:mac:${encObj.nonce}:${encObj.ct}`);
   if (_bytesToHex(macBytes) !== String(encObj.mac).toLowerCase()) {
@@ -107,6 +110,11 @@ async function decryptTunnelSyncPayload(encObj, secretHex) {
     blk++;
   }
   const decoded = JSON.parse(new TextDecoder().decode(plainBytes));
+  return decoded && typeof decoded === 'object' ? decoded : null;
+}
+
+async function decryptTunnelSyncPayload(encObj, secretHex) {
+  const decoded = await decryptTunnelSyncPayloadObj(encObj, secretHex);
   return decoded && decoded.url ? String(decoded.url).trim() : null;
 }
 
@@ -146,7 +154,12 @@ async function _resolveEncryptedTunnelUrl() {
   try {
     const encData = await _fetchEncryptedSyncJson();
     if (!encData) return null;
-    const decryptedUrl = await decryptTunnelSyncPayload(encData, secret);
+    const decoded = await decryptTunnelSyncPayloadObj(encData, secret);
+    if (!decoded) return null;
+    if (decoded.spaces_url && String(decoded.spaces_url).startsWith('https://')) {
+      localStorage.setItem('melo_spaces_url', String(decoded.spaces_url).trim().replace(/\/+$/, ''));
+    }
+    const decryptedUrl = decoded.url ? String(decoded.url).trim() : '';
     if (decryptedUrl && decryptedUrl.startsWith('https://')) {
       localStorage.setItem('melo_server_url', decryptedUrl);
       const inp = document.getElementById('serverUrlInput');
@@ -184,10 +197,87 @@ async function discoverEncryptedTunnelNow(silent = false) {
       return decryptedUrl;
     }
   }
+  const cloudOk = await syncCloudCatalog();
+  updateHeaderStatus();
+  renderCurrentView();
+  if (cloudOk) {
+    if (!silent) {
+      showToast('☁️ PC apagada • Biblioteca en la nube conectada en modo lectura');
+      closeServerModal();
+    }
+    return getSpacesBaseUrl();
+  }
   if (!silent) {
     showToast('⚠️ Tu PC parece estar apagada o sin iniciar_pwa.bat abierto.');
   }
   return null;
+}
+
+function isLocalPcHost() {
+  const h = window.location.hostname.toLowerCase();
+  return h === '127.0.0.1' || h === 'localhost';
+}
+
+function hasOnlineCatalog() {
+  return isServerOnline || isCloudOnline;
+}
+
+function getSpacesBaseUrl() {
+  return (localStorage.getItem('melo_spaces_url') || '').trim().replace(/\/+$/, '');
+}
+
+function resolveCloudAssetUrl(spacesBase, relOrAbs) {
+  if (!relOrAbs) return '';
+  if (/^https?:\/\//i.test(relOrAbs)) return relOrAbs;
+  return `${spacesBase}/${String(relOrAbs).replace(/^\/+/, '')}`;
+}
+
+async function syncCloudCatalog() {
+  if (!navigator.onLine) {
+    isCloudOnline = false;
+    return false;
+  }
+  let spacesBase = getSpacesBaseUrl();
+  if (!spacesBase && localStorage.getItem('melo_pair_secret')) {
+    await _resolveEncryptedTunnelUrl();
+    spacesBase = getSpacesBaseUrl();
+  }
+  if (!spacesBase) {
+    isCloudOnline = false;
+    return false;
+  }
+
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4500);
+    const res = await fetch(`${spacesBase}/catalog.json?t=${Date.now()}`, {
+      signal: ctrl.signal,
+      cache: 'no-store',
+    });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const rawBooks = Array.isArray(data.books) ? data.books : [];
+    cloudBooks = rawBooks.map((b) => ({
+      ...b,
+      is_cloud_readonly: true,
+      cover_url: resolveCloudAssetUrl(spacesBase, b.cover_url),
+      chapters: (b.chapters || []).map((ch) => ({
+        ...ch,
+        audio_url: resolveCloudAssetUrl(spacesBase, ch.audio_url),
+        text_url: resolveCloudAssetUrl(spacesBase, ch.text_url),
+      })),
+    }));
+    const becameCloud = !isCloudOnline;
+    isCloudOnline = true;
+    if (becameCloud && !isServerOnline && !isPlayerLoaded && !hasUserInteracted) {
+      restoreLastPlayerSession();
+    }
+    return true;
+  } catch (_) {
+    isCloudOnline = false;
+    return false;
+  }
 }
 
 // --- CONFIGURACIÓN DE URL DEL SERVIDOR (SOPORTE GITHUB PAGES + TÚNEL CLOUDFLARE) ---
@@ -294,15 +384,14 @@ function getMergedBooks() {
     map.set(b.id, { ...b, is_offline_cached: true });
   }
 
-  if (isServerOnline) {
-    for (const sb of serverBooks) {
-      const prev = map.get(sb.id);
-      map.set(sb.id, {
-        ...(prev || {}),
-        ...sb,
-        cover_data_url: prev ? prev.cover_data_url : null,
-      });
-    }
+  const remoteList = isServerOnline ? serverBooks : isCloudOnline ? cloudBooks : [];
+  for (const sb of remoteList) {
+    const prev = map.get(sb.id);
+    map.set(sb.id, {
+      ...(prev || {}),
+      ...sb,
+      cover_data_url: prev ? prev.cover_data_url : null,
+    });
   }
 
   return Array.from(map.values());
@@ -317,7 +406,7 @@ function getBookCoverSrc(book) {
   if (!isServerOnline && book.cover_data_url) {
     return book.cover_data_url;
   }
-  if (book.cover_url && getServerBaseUrl()) {
+  if (book.cover_url && (isServerOnline || book.cover_url.startsWith('http'))) {
     return apiUrl(book.cover_url);
   }
   if (book.cover_data_url) {
@@ -362,6 +451,7 @@ async function syncWithServer(tryTunnelDiscoveryOnFail = true) {
 
     if (!navigator.onLine) {
       isServerOnline = false;
+      isCloudOnline = false;
       return;
     }
 
@@ -371,6 +461,7 @@ async function syncWithServer(tryTunnelDiscoveryOnFail = true) {
     }
     if (!base) {
       isServerOnline = false;
+      await syncCloudCatalog();
       return;
     }
 
@@ -387,9 +478,13 @@ async function syncWithServer(tryTunnelDiscoveryOnFail = true) {
     serverBooks = data.books || [];
     serverVoices = data.voices || [];
     geminiPoolStatus = data.gemini_pool || null;
+    serverSpacesStatus = data.spaces_status || null;
     detectedTunnelUrl = data.tunnel_url || '';
     if (data.gh_pages_url) serverGhPagesUrl = data.gh_pages_url;
     if (data.pairing_url) serverPairingUrl = data.pairing_url;
+    if (data.spaces_url && String(data.spaces_url).startsWith('https://')) {
+      localStorage.setItem('melo_spaces_url', String(data.spaces_url).trim().replace(/\/+$/, ''));
+    }
     const becameOnline = !isServerOnline;
     isServerOnline = true;
 
@@ -442,8 +537,13 @@ async function syncWithServer(tryTunnelDiscoveryOnFail = true) {
         return await syncWithServer(false);
       }
     }
+    const cloudOk = await syncCloudCatalog();
     if (wasOnline) {
-      showToast('📴 Modo Offline activado • Tu progreso se sigue guardando en el teléfono');
+      showToast(
+        cloudOk
+          ? '☁️ PC desconectada • Reproduciendo en modo lectura desde la nube'
+          : '📴 Modo Offline activado • Tu progreso se sigue guardando en el teléfono'
+      );
     }
   } finally {
     syncInFlight = false;
@@ -459,17 +559,21 @@ function updateHeaderStatus() {
   const totalMB = (downloadedStats.totalBytes / (1024 * 1024)).toFixed(1);
   const pendingCount = window.offlineDB.getPendingOutboxCountSync();
 
+  pill.classList.remove('offline', 'cloud');
   if (isServerOnline) {
-    pill.classList.remove('offline');
     txt.textContent = Number(totalMB) > 0 ? `PC Conectada • ${totalMB} MB Offline` : 'PC Conectada';
+  } else if (isCloudOnline) {
+    pill.classList.add('cloud');
+    txt.textContent = Number(totalMB) > 0 ? `☁️ Nube (Lectura) • ${totalMB} MB` : '☁️ Nube (Solo Lectura)';
   } else {
     pill.classList.add('offline');
     const needsPairing =
       isStaticFrontendHost() &&
       !localStorage.getItem('melo_pair_secret') &&
-      !localStorage.getItem('melo_server_url');
+      !localStorage.getItem('melo_server_url') &&
+      !getSpacesBaseUrl();
     if (needsPairing) {
-      txt.textContent = '🔗 Toca para Vincular PC';
+      txt.textContent = '🔗 Toca para Vincular';
     } else {
       const syncBadge = pendingCount > 0 ? ` • ✓ Progreso guardado` : '';
       txt.textContent = `Offline (${totalMB} MB)${syncBadge}`;
@@ -1206,7 +1310,7 @@ function renderBookDetail() {
       </button>
 
       ${
-        isServerOnline
+        hasOnlineCatalog()
           ? `
         <button
           class="btn btn-secondary"
@@ -1269,7 +1373,7 @@ function renderBookDetail() {
   listEl.innerHTML = filteredChapters
     .map((ch) => {
       const isDl = dlSet.has(ch.id);
-      const isPlayable = isDl || (isServerOnline && ch.status === 'ready');
+      const isPlayable = isDl || (hasOnlineCatalog() && ch.status === 'ready');
       const isPlayingThis = isPlayerLoaded && currentPlayingBookId === b.id && currentPlayingChapterId === ch.id;
       const chProg = getSavedChapterProgress(b.id, ch.id);
       const savedPosSec =
@@ -1444,15 +1548,29 @@ async function fetchCoverAsDataUrl(book) {
 }
 
 async function fetchChapterSpanishText(bookId, chapterId, fallbackPreview = '') {
-  if (!isServerOnline) return fallbackPreview || '';
-  try {
-    const res = await fetch(apiUrl(`/api/books/${bookId}/chapter/${chapterId}/text`));
-    if (!res.ok) return fallbackPreview || '';
-    const data = await res.json();
-    return data.text_es || fallbackPreview || '';
-  } catch (_) {
-    return fallbackPreview || '';
+  if (isServerOnline) {
+    try {
+      const res = await fetch(apiUrl(`/api/books/${bookId}/chapter/${chapterId}/text`));
+      if (res.ok) {
+        const data = await res.json();
+        return data.text_es || fallbackPreview || '';
+      }
+    } catch (_) {}
   }
+  if (isCloudOnline) {
+    try {
+      const book = getBookById(bookId);
+      const ch = book ? (book.chapters || []).find((c) => c.id === chapterId) : null;
+      if (ch && ch.text_url) {
+        const res = await fetch(ch.text_url);
+        if (res.ok) {
+          const txt = await res.text();
+          return txt || fallbackPreview || '';
+        }
+      }
+    } catch (_) {}
+  }
+  return fallbackPreview || '';
 }
 
 async function downloadFullBookOffline(bookId) {
@@ -1538,8 +1656,8 @@ async function toggleSingleChapterOffline(bookId, chapterId) {
     return;
   }
 
-  if (!isServerOnline) {
-    showToast('⚠️ Conéctate a la PC para descargar este capítulo.');
+  if (!hasOnlineCatalog()) {
+    showToast('⚠️ Sin conexión a tu PC ni a la nube para descargar este capítulo.');
     return;
   }
 
@@ -1737,7 +1855,7 @@ async function attachAudioSourceForChapter(bookId, chapterId) {
   let playingFromOffline = false;
 
   const isOfflineStale =
-    isServerOnline &&
+    hasOnlineCatalog() &&
     ch.status === 'ready' &&
     offlineRec &&
     ch.audio_mtime &&
@@ -1768,7 +1886,7 @@ async function attachAudioSourceForChapter(bookId, chapterId) {
     currentObjectUrl = URL.createObjectURL(offlineRec.blob);
     audio.src = currentObjectUrl;
     playingFromOffline = true;
-  } else if (isServerOnline && ch.status === 'ready') {
+  } else if (hasOnlineCatalog() && ch.status === 'ready' && ch.audio_url) {
     audio.src = apiUrl(ch.audio_url);
     playingFromOffline = false;
   } else {
@@ -1960,8 +2078,8 @@ async function restoreLastPlayerSession() {
   const dlSet = downloadedStats.byBook[book.id] ? downloadedStats.byBook[book.id].chapters : new Set();
   const chapters = book.chapters || [];
   const ch =
-    chapters.find((c) => c.id === targetChId && (dlSet.has(c.id) || (isServerOnline && c.status === 'ready'))) ||
-    chapters.find((c) => dlSet.has(c.id) || (isServerOnline && c.status === 'ready'));
+    chapters.find((c) => c.id === targetChId && (dlSet.has(c.id) || (hasOnlineCatalog() && c.status === 'ready'))) ||
+    chapters.find((c) => dlSet.has(c.id) || (hasOnlineCatalog() && c.status === 'ready'));
 
   if (ch) {
     await playChapter(book.id, ch.id, false);
@@ -2193,7 +2311,7 @@ function nextChapter() {
   if (!book) return;
   const dlSet = downloadedStats.byBook[book.id] ? downloadedStats.byBook[book.id].chapters : new Set();
   const next = (book.chapters || []).find(
-    (c) => c.id > currentPlayingChapterId && (dlSet.has(c.id) || (isServerOnline && c.status === 'ready'))
+    (c) => c.id > currentPlayingChapterId && (dlSet.has(c.id) || (hasOnlineCatalog() && c.status === 'ready'))
   );
   if (next) {
     playChapter(book.id, next.id, true);
@@ -2214,7 +2332,7 @@ function prevChapter() {
   const dlSet = downloadedStats.byBook[book.id] ? downloadedStats.byBook[book.id].chapters : new Set();
   const prev = [...(book.chapters || [])]
     .reverse()
-    .find((c) => c.id < currentPlayingChapterId && (dlSet.has(c.id) || (isServerOnline && c.status === 'ready')));
+    .find((c) => c.id < currentPlayingChapterId && (dlSet.has(c.id) || (hasOnlineCatalog() && c.status === 'ready')));
   if (prev) {
     playChapter(book.id, prev.id, true);
   }
@@ -2300,7 +2418,7 @@ async function loadChapterText(bookId, chapterId) {
     }
   } catch (_) {}
 
-  if (!isServerOnline) {
+  if (!hasOnlineCatalog()) {
     box.textContent =
       (ch && ch.preview_es) ||
       'Descarga este capítulo al teléfono con tu PC conectada para disponer del texto completo sin internet.';
@@ -2309,16 +2427,15 @@ async function loadChapterText(bookId, chapterId) {
 
   try {
     box.textContent = 'Cargando texto en español...';
-    const res = await fetch(apiUrl(`/api/books/${bookId}/chapter/${chapterId}/text`));
-    const data = await res.json();
-    const fullText = data.text_es || (ch && ch.preview_es) || 'Sin texto disponible.';
+    const textEs = await fetchChapterSpanishText(bookId, chapterId, ch ? ch.preview_es : '');
+    const fullText = textEs || (ch && ch.preview_es) || 'Sin texto disponible.';
     box.textContent = fullText;
 
     // Si el capítulo ya tenía su MP3 guardado offline, enriquecerlo también con el texto completo
-    if (data.text_es && ch) {
+    if (textEs && ch) {
       const offlineRec = await window.offlineDB.getChapterAudio(bookId, chapterId);
       if (offlineRec && offlineRec.blob && (!offlineRec.text_es || offlineRec.text_es.length < 80)) {
-        window.offlineDB.saveChapterAudio(bookId, ch, offlineRec.blob, data.text_es).catch(() => {});
+        window.offlineDB.saveChapterAudio(bookId, ch, offlineRec.blob, textEs).catch(() => {});
       }
     }
   } catch (_) {
@@ -2358,7 +2475,7 @@ async function saveQuickBookmarkFromPlayer() {
     const offRec = await window.offlineDB.getChapterAudio(currentPlayingBookId, currentPlayingChapterId);
     if (offRec && offRec.text_es) sourceText = offRec.text_es;
   } catch (_) {}
-  if (!sourceText && isServerOnline) {
+  if (!sourceText && hasOnlineCatalog()) {
     sourceText = await fetchChapterSpanishText(currentPlayingBookId, currentPlayingChapterId, ch ? ch.preview_es : '');
   }
   const snippet = extractApproximateChapterSnippet(sourceText || (ch && ch.preview_es) || '', posSec, durSec);
@@ -2992,7 +3109,11 @@ function renderQueueView() {
   if (!isServerOnline) {
     container.innerHTML = `
       <div style="color: var(--muted); font-size: 0.86rem; padding: 12px 0;">
-        📴 Actualmente estás en <strong>Modo Offline</strong>. Conéctate a la PC para ver el progreso de traducción en vivo.
+        ${
+          isCloudOnline
+            ? '☁️ Estás en <strong>Modo Nube (Solo Lectura)</strong>. Puedes escuchar y descargar libros, pero enciende tu PC para agregar o modificar audiolibros.'
+            : '📴 Actualmente estás en <strong>Modo Offline</strong>. Conéctate a la PC para ver el progreso de traducción en vivo.'
+        }
       </div>
     `;
     return;
@@ -3258,6 +3379,48 @@ async function openServerModal() {
     tunnelBox.style.display = 'none';
   }
 
+  const spacesBox = document.getElementById('spacesCloudStatusBox');
+  const spacesText = document.getElementById('spacesCloudSummaryText');
+  const spacesLocalControls = document.getElementById('spacesLocalControls');
+  if (spacesBox && spacesText) {
+    const isLocal = isLocalPcHost();
+    const hasSpacesUrl = Boolean(getSpacesBaseUrl());
+    const st = serverSpacesStatus || {};
+    if (isLocal || isCloudOnline || hasSpacesUrl) {
+      spacesBox.style.display = 'block';
+      if (isLocal) {
+        if (st.configured) {
+          const syncInfo = st.running
+            ? `Subiendo (${st.uploaded_files || 0}/${st.total_files || 0})...`
+            : st.last_sync_at
+            ? `Última subida: ${st.last_sync_at}`
+            : st.current_detail || 'Listo para sincronizar';
+          spacesText.textContent = `✅ Activo en "${st.bucket}" (${st.region}) • ${syncInfo}`;
+        } else {
+          spacesText.textContent = 'Aún no configurado en tu PC. Agrega tus credenciales abajo para subir tus capítulos.';
+        }
+      } else if (isCloudOnline) {
+        spacesText.textContent = `✅ Conectado en modo solo lectura (${cloudBooks.length} libros disponibles 24/7 sin PC).`;
+      } else {
+        spacesText.textContent = '☁️ Ruta en la nube guardada (solo lectura).';
+      }
+      if (spacesLocalControls) {
+        spacesLocalControls.style.display = isLocal && isServerOnline ? 'block' : 'none';
+        const syncBtn = document.getElementById('spacesSyncNowBtn');
+        if (syncBtn) {
+          syncBtn.style.display = st.configured ? 'block' : 'none';
+          syncBtn.disabled = Boolean(st.running);
+        }
+        const cfgDetails = document.getElementById('spacesConfigDetails');
+        if (cfgDetails && !st.configured) {
+          cfgDetails.open = true;
+        }
+      }
+    } else {
+      spacesBox.style.display = 'none';
+    }
+  }
+
   const est = await window.offlineDB.getStorageEstimate();
   const dlMB = (downloadedStats.totalBytes / (1024 * 1024)).toFixed(1);
   document.getElementById('storageUsageText').textContent = `${dlMB} MB en audiolibros (Cuota disp: ${
@@ -3312,6 +3475,65 @@ function copyDetectedTunnel() {
   navigator.clipboard.writeText(detectedTunnelUrl).then(() => {
     showToast('📋 Link directo de Cloudflare copiado al portapapeles');
   });
+}
+
+async function syncSpacesNow() {
+  if (!isServerOnline || !isLocalPcHost()) return;
+  const btn = document.getElementById('spacesSyncNowBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '⏳ Iniciando sincronización con Spaces...';
+  }
+  try {
+    const res = await fetch(apiUrl('/api/spaces/sync'), { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || 'Error iniciando sincronización');
+    serverSpacesStatus = data.spaces_status || serverSpacesStatus;
+    showToast('☁️ Subida incremental a Spaces iniciada en segundo plano');
+    openServerModal();
+  } catch (e) {
+    showToast(`⚠️ ${e.message}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '☁️ Subir / Sincronizar Capítulos a Spaces Ahora';
+    }
+  }
+}
+
+async function saveSpacesConfigLocal() {
+  if (!isServerOnline || !isLocalPcHost()) {
+    showToast('⚠️ Solo disponible desde tu PC local.');
+    return;
+  }
+  const bucket = (document.getElementById('spacesBucketInput').value || '').trim();
+  const region = (document.getElementById('spacesRegionInput').value || 'nyc3').trim();
+  const key = (document.getElementById('spacesKeyInput').value || '').trim();
+  const secret = (document.getElementById('spacesSecretInput').value || '').trim();
+  const cdnUrl = (document.getElementById('spacesCdnInput').value || '').trim();
+  if (!bucket || !key || !secret) {
+    showToast('⚠️ Completa el nombre del Space, Access Key y Secret Key.');
+    return;
+  }
+  try {
+    const res = await fetch(apiUrl('/api/spaces/config'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bucket, region, key, secret, cdn_url: cdnUrl }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || 'No se pudo guardar');
+    if (data.spaces_url) {
+      localStorage.setItem('melo_spaces_url', data.spaces_url);
+    }
+    serverSpacesStatus = data.spaces_status || null;
+    document.getElementById('spacesKeyInput').value = '';
+    document.getElementById('spacesSecretInput').value = '';
+    showToast('✅ Spaces guardado • Subiendo tu biblioteca en segundo plano');
+    openServerModal();
+  } catch (e) {
+    showToast(`⚠️ ${e.message}`);
+  }
 }
 
 // --- UTILIDADES ---
