@@ -1,4 +1,4 @@
-const CACHE_NAME = 'melo-audiolibros-shell-v8';
+const CACHE_NAME = 'melo-audiolibros-shell-v9';
 const APP_SHELL = [
   './',
   './index.html',
@@ -58,11 +58,13 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Nunca interceptar API, audios MP3 ni el archivo cifrado de descubrimiento de túnel
+  // Nunca interceptar API, audios MP3, textos de capítulos, catálogo ni archivo cifrado de descubrimiento
   if (
     url.pathname.includes('/api/') ||
     url.pathname.includes('/books/') ||
     url.pathname.endsWith('.mp3') ||
+    url.pathname.endsWith('.txt') ||
+    url.pathname.endsWith('catalog.json') ||
     url.pathname.endsWith('tunnel_sync.json')
   ) {
     return;
