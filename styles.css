@@ -115,6 +115,10 @@ body {
   background: var(--accent);
 }
 
+.conn-pill.cloud .conn-dot {
+  background: var(--blue);
+}
+
 .install-btn {
   background: var(--accent-glow);
   color: var(--accent-hover);
